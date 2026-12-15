@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Payment Gateway Integration Options: Build a Backend That Handles Retries</title>
+<style>body{max-width:720px;margin:40px auto;padding:0 18px;font:17px/1.65 Georgia,serif;color:#222}h1,h2,h3{font-family:Arial,sans-serif;line-height:1.25}a{color:#0645ad}pre{background:#f4f4f4;padding:12px;overflow:auto}code{font-size:14px}</style>
+</head>
+<body>
+<p><a href="./">Payments API Cookbook</a></p>
+<article>
+<h1>Payment Gateway Integration Options: Build a Backend That Handles Retries</h1>
+<p><em>By Arun Bathini, 15 December 2026</em></p>
+<p>Your checkout shows a timeout, but you don't know whether the payment went through. The customer clicks again, and your backend has to decide whether to retry, wait or release the order.</p>
+<p>You can use a hosted checkout, embedded payment fields or a direct API integration. Each needs server-side controls for repeat requests, payment updates and matching money to orders.</p>
+<p>This guide is for a developer adding online payments to a UK shop backend.</p>
+<h2>Why Repeat Requests Need a Plan</h2>
+<p>A request can succeed even when your server never receives its reply. Idempotency means repeating an operation has no additional effect beyond the first successful attempt. The IETF describes an HTTP header for making operations such as payment creation tolerate retries, but that document is a draft, not proof that your provider supports it (<a href="https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/">IETF, 2026</a>).</p>
+<p>Build duplicate protection into your application. Treat an unanswered request as an unknown outcome that needs checking before another payment attempt.</p>
+<h2>Choose How Checkout Connects to Your Backend</h2>
+<p>When comparing <a href="https://paywithatoa.com/gb/integrations">payment gateway integration options</a>, check how each route lets your backend create payments, retrieve their status and match them to orders.</p>
+<p>The main routes are:</p>
+<ul>
+<li><strong>Hosted checkout:</strong> the customer completes payment on a provider's page. Your backend still needs to confirm the result before releasing goods.</li>
+<li><strong>Embedded fields:</strong> payment fields sit within your checkout. Confirm which parts the provider handles and which your application owns.</li>
+<li><strong>Direct API integration:</strong> your server controls more of the payment flow. Check the documented authentication, request fields and failure handling before building.</li>
+</ul>
+<p>An API is the interface your server uses to communicate with the provider. Keep that communication behind your backend so browser requests cannot set trusted prices or expose secret credentials.</p>
+<p>Whichever route you choose, a return to your success page should trigger a status check. It should never be enough on its own to mark an order paid.</p>
+<h2>Build the Server-Side Flow Step by Step</h2>
+<h3>1. Save the Order Before Requesting Payment</h3>
+<p>Calculate the amount from trusted product, delivery and discount records. Save the order, currency and expected amount before contacting the provider.</p>
+<p>Keep the order reference separate from the provider's payment identifier and customer identifier. Confirm the documented amount unit when preparing requests; do not assume every API expects minor currency units.</p>
+<p>Create a payment-attempt record linked to the order. It gives support staff and recovery jobs somewhere to record what happened if the connection fails.</p>
+<h3>2. Prevent Concurrent Payment Creation</h3>
+<p>A browser refresh and a background retry can reach your server together. Checking for an existing payment is necessary, but concurrent requests also need a database constraint or lock.</p>
+<p>For example, this local table allows one active creation record per order:</p>
+<pre><code class="language-sql">CREATE TABLE payment_creation (
+    order_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    provider_payment_id TEXT
+);
+</code></pre>
+<p>Claim the record before making the external request. If another process already owns it, inspect its progress instead of starting another payment.</p>
+<p>After a timeout, look for an existing payment using the order reference before retrying. If the provider cannot establish the outcome, leave the attempt unresolved and investigate rather than risk charging again.</p>
+<p>Do not add an idempotency header unless the provider documents support for it. A local lock prevents concurrent creation in your application; it cannot undo a payment already accepted elsewhere.</p>
+<h3>3. Record the Immediate Response</h3>
+<p>Save the provider's payment identifier and returned status against the attempt. Handle an immediate failure directly instead of waiting for a later notification that may never arrive.</p>
+<p>For an uncertain result, show the customer that payment is being checked. Offer another attempt only when your backend has established that it is safe.</p>
+<h3>4. Save Webhooks Before Processing Them</h3>
+<p>A webhook is a notification sent from the provider to your server. The Standard Webhooks specification recommends sender retries over multiple days, so design your receiver to handle repeated deliveries (<a href="https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md">Standard Webhooks, 2026</a>).</p>
+<p>Verify the notification using the provider's documented signature scheme. A signature helps establish that the message came from the expected sender and has not changed; where documented, also check its timestamp to reject old messages being replayed.</p>
+<p>Store each verified event durably before acknowledging it. Give the event identifier a unique constraint, and create a processing job in the same database transaction:</p>
+<pre><code class="language-sql">BEGIN;
+
+INSERT INTO webhook_inbox (event_id, payload)
+VALUES (:event_id, :payload);
+
+INSERT INTO payment_jobs (event_id, state)
+VALUES (:event_id, 'pending');
+
+COMMIT;
+</code></pre>
+<p>This is local database code, not a provider endpoint. Define both tables and their constraints in your application, and roll back if either insert fails.</p>
+<p>A duplicate-key result needs separate handling: acknowledge an already stored event without creating another job. If storage fails, return a failure response so delivery can be retried; do not acknowledge work that exists only in memory.</p>
+<h3>5. Control Status Changes and Order Release</h3>
+<p>Map the provider's documented statuses to a small set of internal states. Define permitted transitions explicitly, so a delayed pending notification cannot move a paid order backwards.</p>
+<p>Keep refunds separate from payment completion. Refunding money changes the financial record, but it should not make the original payment look as though it never succeeded.</p>
+<p>Process the event and record the order-release job in one database transaction. Make the release action safe to repeat, so replaying a job cannot dispatch the same order again.</p>
+<p>Quarantine unknown event types for investigation and return a failure response. Silently accepting them can hide a payment update your application does not understand.</p>
+<h3>6. Reconcile Orders, Payments and Money Received</h3>
+<p>Reconciliation means matching your records to the provider's records and the money received. It catches gaps that event processing alone may miss.</p>
+<p>Run a scheduled job that checks unresolved attempts and compares payment identifiers, order references, amounts and currencies. Where reports are available, track fees, refunds and payouts separately: a successful payment and a payout into the shop's bank account are different records.</p>
+<p>Handle each item independently. Record matches, exceptions and actions taken so one broken record does not stop the remaining work or disappear from the next run.</p>
+<h2>Mistakes to Avoid</h2>
+<ul>
+<li><strong>Trusting the browser:</strong> calculate totals and confirm payment status on the server.</li>
+<li><strong>Retrying an unknown result:</strong> search for the existing payment first.</li>
+<li><strong>Acknowledging too early:</strong> commit the event and processing job before returning success.</li>
+<li><strong>Confusing receipt with completion:</strong> storing a webhook does not mean its payment update has been applied.</li>
+<li><strong>Replacing history with one status:</strong> retain attempts and events so support can explain what happened.</li>
+</ul>
+<h2>Checklist</h2>
+<ul>
+<li>Save the order and payment attempt before contacting the provider.</li>
+<li>Confirm identifier meanings, amount units and documented statuses.</li>
+<li>Protect payment creation against concurrent requests.</li>
+<li>Resolve unknown outcomes before retrying.</li>
+<li>Verify and durably store webhooks.</li>
+<li>Prevent duplicate events from repeating order release.</li>
+<li>Reject backwards status changes.</li>
+<li>Reconcile unresolved attempts and record exceptions.</li>
+</ul>
+<h2>Conclusion</h2>
+<p>A working checkout needs a reliable path from order creation to confirmed payment and matched records. Start by tracing what your backend does after an unanswered request, then close every gap that could create another charge or release an unpaid order.</p>
+</article>
+</body>
+</html>
